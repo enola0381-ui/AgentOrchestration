@@ -1,18 +1,45 @@
 """Metrics collection and reporting."""
 
 import time
-from collections import defaultdict
-from typing import Dict, List
+from collections import defaultdict, deque
 from threading import Lock
+from typing import Deque, Dict, Optional
+
+
+class HistogramSummary:
+    def __init__(self, max_recent_samples: int):
+        self.count = 0
+        self.total = 0.0
+        self.minimum: Optional[float] = None
+        self.maximum: Optional[float] = None
+        self.recent_samples: Deque[float] = deque(maxlen=max_recent_samples)
+
+    def observe(self, value: float) -> None:
+        self.count += 1
+        self.total += value
+        self.minimum = value if self.minimum is None else min(self.minimum, value)
+        self.maximum = value if self.maximum is None else max(self.maximum, value)
+        self.recent_samples.append(value)
+
+    def snapshot(self) -> Dict:
+        return {
+            "count": self.count,
+            "sum": self.total,
+            "avg": self.total / self.count if self.count else 0,
+            "min": self.minimum if self.minimum is not None else 0,
+            "max": self.maximum if self.maximum is not None else 0,
+            "recent_samples": list(self.recent_samples),
+        }
 
 
 class MetricsCollector:
-    def __init__(self):
+    def __init__(self, max_histogram_samples: int = 100):
         self._lock = Lock()
         self._counters: Dict[str, int] = defaultdict(int)
         self._gauges: Dict[str, float] = {}
-        self._histograms: Dict[str, List[float]] = defaultdict(list)
+        self._histograms: Dict[str, HistogramSummary] = {}
         self._timers: Dict[str, float] = {}
+        self._max_histogram_samples = max(0, max_histogram_samples)
 
     def increment(self, metric: str, value: int = 1) -> None:
         with self._lock:
@@ -24,7 +51,9 @@ class MetricsCollector:
 
     def observe(self, metric: str, value: float) -> None:
         with self._lock:
-            self._histograms[metric].append(value)
+            if metric not in self._histograms:
+                self._histograms[metric] = HistogramSummary(self._max_histogram_samples)
+            self._histograms[metric].observe(value)
 
     def start_timer(self, metric: str) -> None:
         with self._lock:
@@ -34,17 +63,17 @@ class MetricsCollector:
         with self._lock:
             if metric in self._timers:
                 duration = time.time() - self._timers.pop(metric)
-                self.observe(metric, duration)
-                return duration
-        return 0.0
+            else:
+                return 0.0
+        self.observe(metric, duration)
+        return duration
 
     def snapshot(self) -> Dict:
         with self._lock:
             return {
                 "counters": dict(self._counters),
                 "gauges": dict(self._gauges),
-                "histograms": {k: {"count": len(v), "sum": sum(v), "avg": sum(v) / len(v) if v else 0}
-                               for k, v in self._histograms.items()},
+                "histograms": {k: v.snapshot() for k, v in self._histograms.items()},
             }
 
 
